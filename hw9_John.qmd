@@ -1,0 +1,578 @@
+---
+title: "Research Data Plots"
+subtitle: ""
+author: "John Allard"
+date: "`r format(Sys.Date(), '%d %b %Y')`"
+number-sections: true
+number-offset: 0
+toc: true
+toc-depth: 2
+fig-width: 6
+fig-height: 4
+df-print: kable
+embed-resources: true
+format: 
+  html: 
+    highlight-style: dracula
+    code-tools: true
+    code-fold: show
+    code-summary: "Show the code"
+    code-line-numbers: true
+    code-link: true # only works if code-line-numbers: false
+    toc-float: true
+  docx: 
+    toc-title: "Table of contents"
+    fig-dpi: 600
+    execute:
+      echo: false
+knitr: 
+  opts_chunk: 
+    fig.path: "plots/"
+    fig.keep: "all"
+    dev: ['png', 'pdf']
+    dev.args: 
+      pdf: 
+        encoding: 'WinAnsi'
+        useDingbats: false
+
+# bibliography: apatite-references.bib
+# csl: geological-society-of-america.csl
+
+crossref:
+  fig-prefix: Fig.
+  tbl-prefix: Table
+  ref-hyperlink: true
+
+editor: source
+---
+
+
+
+# Setup
+
+Using `r R.version.string` , @R, and ggplot2 version `r packageVersion("ggplot2")` from the tidyverse [@tidyverse].
+
+```{r}
+#| label: setup
+#| message: false
+
+# load packages
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(forcats)
+library(ggrepel)
+library(sf)
+library(rnaturalearth)
+library(patchwork)
+
+# load script files
+
+```
+
+# Data
+
+```{r}
+# load data
+apatite <- readxl::read_xlsx("data/Allard_apatites.xlsx")
+Cecil2006 <- readxl::read_xlsx("data/cecil2006_apatite.xlsx")
+```
+
+# Plots {#sec-plots}
+
+## Sample locations
+```{r}
+#| label: Plot-1
+#| fig-cap: Sample locations for Allard, 2026 and Cecil, 2006 (U–Th)/He samples. Labels show mean corrected date (Ma) for each sample.
+#| fig-width: 7
+#| fig-height: 6
+
+apatite_samples <- apatite |>
+  mutate(
+    SampleName = as.character(SampleName),
+    mineral = as.character(mineral),
+    Lon_W = as.numeric(Lon_W),
+    Lat_N = as.numeric(Lat_N)
+  ) |>
+  group_by(SampleName, mineral, Lon_W, Lat_N) |>
+  summarize(
+    mean_date = mean(CorrDate, na.rm = TRUE),
+    Dataset = "apatite",
+    .groups = "drop"
+  )
+
+cecil_samples <- Cecil2006 |>
+  mutate(
+    SampleName = as.character(SampleName),
+    mineral = as.character(mineral),
+    Lon_W = -as.numeric(Lon_W),
+    Lat_N = as.numeric(Lat_N)
+  ) |>
+  group_by(SampleName, mineral, Lon_W, Lat_N) |>
+  summarize(
+    mean_date = mean(CorrDate, na.rm = TRUE),
+    Dataset = "Cecil2006",
+    .groups = "drop"
+  )
+
+sample_locations <- bind_rows(apatite_samples, cecil_samples)
+
+sample_locations_sf <- sample_locations |>
+  st_as_sf(coords = c("Lon_W", "Lat_N"), crs = 4326)
+
+sample_labels <- sample_locations_sf |>
+  mutate(
+    Lon_W = st_coordinates(geometry)[,1],
+    Lat_N = st_coordinates(geometry)[,2],
+    label_text = paste0(round(mean_date, 1), " Ma")
+  )
+
+
+# rivers (HydroRIVERS)
+if (!file.exists("cache/rivers_crop.rds")) {
+rivers <- st_read("data/HydroRIVERS_v10_na_shp/HydroRIVERS_v10_na.shp", quiet = TRUE)
+
+# clip to study area
+bbox <- st_bbox(c(
+  xmin = -121.5,
+  xmax = -120.0,
+  ymin = 39.2,
+  ymax = 39.75
+), crs = st_crs(4326))
+
+rivers_crop <- st_crop(rivers, bbox)
+rivers_crop |> readr::write_rds("cache/rivers_crop.rds")
+} else {
+  rivers_crop <- readr::read_rds("cache/rivers_crop.rds")
+}
+
+
+# keep only 5th order rivers
+rivers_major <- rivers_crop |>
+  filter(ORD_FLOW <= 5)   
+
+# plot
+ggplot() +
+  geom_sf(data = rivers_major, color = "steelblue", linewidth = 0.4) +
+  geom_sf(data = sample_locations_sf, aes(shape = mineral, color = Dataset), size = 3) +
+  geom_text_repel(
+    data = sample_labels,
+    aes(x = Lon_W, y = Lat_N, label = label_text, color = Dataset),
+    size = 3,
+    show.legend = FALSE
+  ) +
+  labs(
+    x = "Longitude",
+    y = "Latitude",
+    color = "Study",
+    shape = "Mineral"
+  ) +
+  scale_color_discrete(
+    labels = c("apatite" = "Allard, 2026", "Cecil2006" = "Cecil, 2006")
+  ) +
+  coord_sf(
+    xlim = c(-121.5, -120.0),
+    ylim = c(39.2, 39.75),
+    expand = FALSE
+  ) +
+  theme_bw()
+```
+
+## Corrected date vs. eU
+```{r}
+#| label: Plot-2
+#| fig-cap: Corrected date vs. eU looks for correlation between sample aliquot ages and total radioactive parent isotopes. eU is effective uranium concentration calculated as U + 0.238*Th + 0.0012*Sm after Appendix A of Cooperdock et al., 2019. Uncertainty on the corrected (U-Th)/He date (vertical) is reported at 1σ and includes the propagated total analytical uncertainties (TAU) on the U, Th, Sm and He measurements; uncertainty on eU is reported at 1σ and includes the propagated total analytical uncertainty (TAU) and the uncertainty assigned based on grain geometry following Zeigler et al. (2023) for apatite or Zeigler et al. (2024) for zircon.
+#| fig-width: 7
+#| fig-height: 5
+
+# y-axis limits (age)
+y_min <- 0
+y_max <- 100
+
+# x-axis limits (eU w/uncertainty)
+x_min <- 2
+x_max <- max(apatite$eU + apatite$`± [q]`, na.rm = TRUE) + 5
+
+# sample means
+apatite_means <- apatite |>
+  group_by(SampleName) |>
+  summarize(
+    mean_eU = mean(eU, na.rm = TRUE),
+    mean_date = mean(CorrDate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+apatite |>
+  ggplot(aes(eU, CorrDate, color = SampleName)) +
+  
+  # vertical error bars (date)
+  geom_errorbar(
+    aes(
+      ymin = CorrDate - `± 1s TAU [v]`,
+      ymax = CorrDate + `± 1s TAU [v]`
+    ),
+    width = 0,
+    alpha = 0.5
+  ) +
+  
+  # horizontal error bars (eU)
+  geom_errorbar(
+    aes(
+      xmin = eU - `± [q]`,
+      xmax = eU + `± [q]`
+    ),
+    orientation = "y",
+    width = 0,
+    alpha = 0.5
+  ) +
+  
+  # aliquots
+  geom_point(alpha = 0.6) +
+  
+  # mean points
+  geom_point(
+    data = apatite_means,
+    aes(mean_eU, mean_date),
+    size = 4,
+    shape = 21,
+    fill = "white",
+    stroke = 1.2
+  ) +
+  
+  # labels
+  geom_text(
+    data = apatite_means,
+    aes(mean_eU, mean_date, label = SampleName),
+    vjust = -1,
+    size = 3
+  ) +
+  
+  coord_cartesian(
+    xlim = c(x_min, x_max),
+    ylim = c(y_min, y_max)
+  ) +
+  
+  labs(
+    title = "Date vs eU",
+    y = "Corrected date (Ma)",
+    x = "Effective uranium concentration"
+  )
+
+```
+
+
+## Corrected date grain size
+```{r}
+#| label: Plot-3
+#| fig-cap: Corrected date vs. grain size—equivalent spherical radius (R<sub>S</sub>) looks for correlation between sample aliquot ages and aliquot size. R<sub>S</sub> is the radius of a sphere with an equivalent alpha-ejection correction as the grain, calculated using equation A6 in Cooperdock et al. (2019). Vertical error bars show corrected date uncertainties at 1σ.
+#| fig-width: 7
+#| fig-height: 5
+
+
+# axis limits
+y_min <- 20
+y_max <- 100
+
+x_min <- 20
+x_max <- max(apatite$`ESR Ft (µm) [l]`, na.rm = TRUE) + 10
+
+# compute sample means
+apatite_means_esr <- apatite |>
+  group_by(SampleName) |>
+  summarize(
+    mean_esr_ft = mean(`ESR Ft (µm) [l]`, na.rm = TRUE),
+    mean_date = mean(CorrDate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+apatite |>
+  ggplot(aes(`ESR Ft (µm) [l]`, CorrDate, color = SampleName)) +
+  
+  # vertical error bars (date uncertainty)
+  geom_errorbar(
+    aes(
+      ymin = CorrDate - `± 1s TAU [v]`,
+      ymax = CorrDate + `± 1s TAU [v]`
+    ),
+    width = 0,
+    alpha = 0.5
+  ) +
+  
+  #  aliquots
+  geom_point(alpha = 0.6) +
+  
+  # mean points
+  geom_point(
+    data = apatite_means_esr,
+    aes(mean_esr_ft, mean_date),
+    size = 4,
+    shape = 21,
+    fill = "white",
+    stroke = 1.2
+  ) +
+  
+  # labels for mean points
+  geom_text_repel(
+    data = apatite_means_esr,
+    aes(mean_esr_ft, mean_date, label = SampleName),
+    size = 3,
+    show.legend = FALSE
+  ) +
+  
+  coord_cartesian(
+    xlim = c(x_min, x_max),
+    ylim = c(y_min, y_max)
+  ) +
+  
+  labs(
+    x = expression(R[S]~"(" * mu * "m)"),
+    y = "Corrected date (Ma)"
+  )
+```
+
+## Age vs. elevation
+```{r}
+#| label: Plot-4
+#| fig-cap: Elevation vs. corrected date compares apatite and zircon (U–Th)/He ages with sample elevation for this study and Cecil2006. Larger stand-out points show the mean elevation and mean corrected date for each sample-mineral group.
+#| fig-width: 7
+#| fig-height: 5
+
+# match columns
+apatite_plot <- apatite |>
+  mutate(
+    SampleName = as.character(SampleName),
+    mineral = as.character(mineral),
+    Dataset = "apatite"
+  )
+
+cecil_plot <- Cecil2006 |>
+  mutate(
+    SampleName = as.character(SampleName),
+    mineral = as.character(mineral),
+    Dataset = "Cecil2006"
+  )
+
+# combine
+combined_thermo <- bind_rows(apatite_plot, cecil_plot)
+
+# compute sample means
+thermo_means_elev <- combined_thermo |>
+  group_by(Dataset, SampleName, mineral) |>
+  summarize(
+    mean_elev = mean(Elev_m, na.rm = TRUE),
+    mean_date = mean(CorrDate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+combined_thermo |>
+  ggplot(aes(CorrDate, Elev_m, color = Dataset, shape = mineral)) +
+  
+  # raw aliquots
+  geom_point(alpha = 0.6) +
+  
+  # mean points
+  geom_point(
+    data = thermo_means_elev,
+    aes(mean_date, mean_elev, color = Dataset, shape = mineral),
+    size = 4,
+    stroke = 1.2
+  ) +
+  
+  # labels
+  geom_text_repel(
+    data = thermo_means_elev,
+    aes(mean_date, mean_elev, label = SampleName),
+    size = 3,
+    show.legend = FALSE
+  ) +
+  
+  labs(
+    x = "Corrected date (Ma)",
+    y = "Elevation (m)",
+    color = "Study",
+    shape = "Mineral"
+  ) +
+  scale_color_discrete(
+    labels = c("apatite" = "Allard, 2026", "Cecil2006" = "Cecil, 2006")
+  )
+```
+
+
+```{r}
+#| label: Plot-5-compound
+#| fig-cap: Corrected date plotted against effective uranium concentration (eU) and equivalent spherical radius (R<sub>S</sub>) for apatite aliquots. In the left panel, point fill shows R<sub>S</sub> bins; in the right panel, point fill shows eU bins. Point shape distinguishes samples. Error bars show 1σ uncertainties on corrected dates and eU.
+#| fig-width: 10
+#| fig-height: 5
+
+
+# ordered factor levels
+apatite_plot <- apatite |>
+  mutate(
+    SampleName = factor(
+      SampleName,
+      levels = c("22JC-10", "JA25-002", "JA25-003")
+    ),
+    Rs_bin = cut(
+      `ESR Ft (µm) [l]`,
+      breaks = c(35, 43, 50, 60),
+      labels = c("37–43 µm", "43–50 µm", "50–60 µm"),
+      include.lowest = TRUE
+    ) |>
+      factor(levels = c("37–43 µm", "43–50 µm", "50–60 µm")),
+    eU_bin = cut(
+      eU,
+      breaks = c(8, 16, 25, 40),
+      labels = c("8–16 ppm", "16–25 ppm", "25–40 ppm"),
+      include.lowest = TRUE
+    ) |>
+      factor(levels = c("8–16 ppm", "16–25 ppm", "25–40 ppm"))
+  )
+
+# shared y-axis limits
+y_min <- 0
+y_max <- 100
+# panel-specific x-axis limits
+x1_min <- 5
+x1_max <- max(apatite_plot$eU + apatite_plot$`± [q]`, na.rm = TRUE) + 5
+
+x2_min <- 35
+x2_max <- 42.5
+
+# sample shapes
+sample_shapes <- c(
+  "22JC-10" = 21,
+  "JA25-002" = 22,
+  "JA25-003" = 24
+)
+
+# panel A: date vs eU, fill = Rs bins
+p_eu <- ggplot(apatite_plot, aes(x = eU, y = CorrDate)) +
+  geom_errorbar(
+    aes(
+      ymin = CorrDate - `± 1s TAU [v]`,
+      ymax = CorrDate + `± 1s TAU [v]`
+    ),
+    width = 0,
+    color = "grey55",
+    alpha = 0.8,
+    linewidth = 0.5
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = eU - `± [q]`,
+      xmax = eU + `± [q]`
+    ),
+    orientation = "y",
+    width = 0,
+    color = "grey55",
+    alpha = 0.8,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(fill = Rs_bin, shape = SampleName),
+    size = 3.2,
+    color = "black",
+    stroke = 0.8
+  ) +
+  scale_shape_manual(values = sample_shapes) +
+  scale_fill_manual(
+    values = c(
+      "37–43 µm" = "#FDE725",
+      "43–50 µm" = "#35B779",
+      "50–60 µm" = "#31688E"
+    ),
+    breaks = c("37–43 µm", "43–50 µm", "50–60 µm"),
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(x1_min, x1_max),
+    ylim = c(y_min, y_max)
+  ) +
+  labs(
+    x = "eU (ppm)",
+    y = "Corrected date (Ma)",
+    fill = expression(R[S]),
+    shape = "Sample"
+  ) +
+  guides(
+    fill = guide_legend(
+      override.aes = list(shape = 21, size = 3.5, color = "black")
+    ),
+    shape = guide_legend(
+      override.aes = list(fill = "white", size = 3.5, color = "black")
+    )
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_line(color = "grey90"),
+    panel.grid.major = element_line(color = "grey85")
+  )
+
+# panel B: date vs Rs, fill = eU bins
+p_rs <- ggplot(apatite_plot, aes(x = `ESR Ft (µm) [l]`, y = CorrDate)) +
+  geom_errorbar(
+    aes(
+      ymin = CorrDate - `± 1s TAU [v]`,
+      ymax = CorrDate + `± 1s TAU [v]`
+    ),
+    width = 0,
+    color = "grey55",
+    alpha = 0.8,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(fill = eU_bin, shape = SampleName),
+    size = 3.2,
+    color = "black",
+    stroke = 0.8
+  ) +
+  scale_shape_manual(values = sample_shapes) +
+  scale_fill_manual(
+    values = c(
+      "8–16 ppm" = "#FEE08B",
+      "16–25 ppm" = "#F46D43",
+      "25–40 ppm" = "#D73027"
+    ),
+    breaks = c("8–16 ppm", "16–25 ppm", "25–40 ppm"),
+    drop = FALSE
+  ) +
+  coord_cartesian(
+    xlim = c(x2_min, x2_max),
+    ylim = c(y_min, y_max)
+  ) +
+  labs(
+    x = expression(R[S]~"(" * mu * "m)"),
+    y = NULL,
+    fill = "eU",
+    shape = "Sample"
+  ) +
+  guides(
+    fill = guide_legend(
+      override.aes = list(shape = 21, size = 3.5, color = "black")
+    ),
+    shape = guide_legend(
+      override.aes = list(fill = "white", size = 3.5, color = "black")
+    )
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_line(color = "grey90"),
+    panel.grid.major = element_line(color = "grey85")
+  )
+
+# combine
+p_eu + p_rs + plot_layout(ncol = 2)
+```
+
+# Tables
+```{r}
+#| label: data-table
+#| tbl-cap: data table
+#| tbl-cap-location: top
+
+```
+
+## References
